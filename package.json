@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:server": "npx wrangler pages dev public --port 8787",
-    "build": "vite build",
+    "dev:server": "npx wrangler dev --port 8787",
+    "build": "vite build && npx wrangler pages functions build --outdir=./dist/worker/",
+    "build:worker": "npx wrangler pages functions build --outdir=./dist/worker/",
     "preview": "vite preview",
     "test": "vitest --passWithNoTests",
     "test:run": "vitest run --passWithNoTests",
