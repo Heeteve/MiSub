@@ -21,7 +21,11 @@ database_id = "b7d34386-8dd1-4588-a6e5-2b7be9ca90ba"
 
 [observability.logs]
 enabled = true
+head_sampling_rate = 1
+persist = true
 invocation_logs = true
 
 [observability.traces]
 enabled = true
+persist = true
+head_sampling_rate = 1
