@@ -202,7 +202,6 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
             'mode': 'rule',
             'log-level': 'info',
             'external-controller': ':9090',
-
             'dns': {
                 'enable': true,
                 'ipv6': false,
@@ -304,7 +303,6 @@ export function generateBuiltinClashConfig(nodeList, options = {}) {
                     'speedtest.cros.wr.pvp.net'
                 ]
             },
-
             'proxies': publicProxies,
             'profile': {
                 'store-selected': true,
