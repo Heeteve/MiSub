@@ -18,3 +18,10 @@ id = "ad952146fccc43c9bd1ae9899b32e180"
 binding = "MISUB_DB"
 database_name = "misub"
 database_id = "b7d34386-8dd1-4588-a6e5-2b7be9ca90ba"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
