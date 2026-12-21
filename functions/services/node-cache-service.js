@@ -9,12 +9,40 @@
  * 策略：仅首次缓存 - 首次同步获取，后续返回缓存+后台刷新
  */
 const CACHE_CONFIG = {
-    KEY_PREFIX: 'node_cache_',           // 缓存键前缀
-    FRESH_TTL: 3 * 60 * 1000,            // 新鲜期：3 分钟（命中时不触发后台刷新）
-    STALE_TTL: 60 * 60 * 1000,           // 可用期：1 小时（超过后同步获取）
-    MAX_AGE: 12 * 60 * 60 * 1000,        // 最大缓存时间：12 小时
-    BACKGROUND_REFRESH_TIMEOUT: 25000    // 后台刷新超时：25 秒
+    KEY_PREFIX: 'node_cache_', // 缓存键前缀
+    FRESH_TTL: 3 * 60 * 1000, // 新鲜期：3 分钟（命中时不触发后台刷新）
+    STALE_TTL: 60 * 60 * 1000, // 可用期：1 小时（超过后同步获取）
+    MAX_AGE: 12 * 60 * 60 * 1000, // 最大缓存时间：12 小时
+    BACKGROUND_REFRESH_TIMEOUT: 25000, // 后台刷新超时：25 秒
 };
+
+// A truncated upstream response can still contain a few valid nodes. Protect
+// a previously healthy large cache from being replaced by that partial result.
+const SHRINK_PROTECTION_MIN_CACHED_NODES = 10;
+const SHRINK_PROTECTION_MAX_RATIO = 0.3;
+
+export function isSuspiciousNodeCountDrop(previousCount, nextCount) {
+    const previous = Number(previousCount);
+    const next = Number(nextCount);
+    if (!Number.isFinite(previous) || !Number.isFinite(next)) return false;
+    if (previous < SHRINK_PROTECTION_MIN_CACHED_NODES || next >= previous) return false;
+    return next / previous < SHRINK_PROTECTION_MAX_RATIO;
+}
+
+export function isLikelyPartialAggregateNodeList(nodes) {
+    const lines = String(nodes || '')
+        .split(/\r?\n+/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    if (lines.length < 2 || lines.length > 3) return false;
+    const hasTrafficNode = lines.some((line) => /@127\.0\.0\.1(?::443)?(?:[/?#]|$)/i.test(line));
+    const hasUuidNamedNode = lines.some((line) =>
+        /^(?:vless|vmess|trojan):\/\/.*#[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[?&])/i.test(
+            line
+        )
+    );
+    return hasTrafficNode && hasUuidNamedNode;
+}
 
 /**
  * 生成缓存键
@@ -26,12 +54,47 @@ export function generateCacheKey(type, identifier) {
     return `${CACHE_CONFIG.KEY_PREFIX}${type}_${identifier}`;
 }
 
+// 64 位 FNV-1a 变体：两路不同初值的 32 位哈希拼在一起，碰撞概率可以忽略
+function hashCacheVariant(text) {
+    let high = 0x5bd1e995;
+    let low = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        high = Math.imul(high ^ code, 0x01000193);
+        low = Math.imul(low ^ code, 0x01000193);
+    }
+    return ((BigInt(high >>> 0) << 32n) | BigInt(low >>> 0)).toString(36);
+}
+
+/**
+ * 生成带请求级参数的聚合缓存键。
+ *
+ * exclude / rename / emoji 等请求级参数会改变生成结果：带参数的请求必须使用独立的缓存键，
+ * 否则处理后的节点会被写进共享缓存，串到随后不带参数的请求上。
+ * 不带参数时与 generateCacheKey 完全一致，老缓存照常命中。
+ *
+ * @param {string} type - 缓存类型 ('profile' | 'token')
+ * @param {string} identifier - 标识符
+ * @param {{include?: string|null, exclude?: string|null, rename?: string|null, emoji?: string|null}} [params]
+ * @returns {string} 缓存键
+ */
+export function generateRequestVariantCacheKey(type, identifier, params = {}) {
+    const base = generateCacheKey(type, identifier);
+    const parts = [];
+    if (params.include) parts.push(`i:${params.include}`);
+    if (params.exclude) parts.push(`e:${params.exclude}`);
+    if (params.rename) parts.push(`r:${params.rename}`);
+    if (params.emoji) parts.push(`m:${params.emoji}`);
+    if (parts.length === 0) return base;
+    return `${base}_${hashCacheVariant(parts.join('|'))}`;
+}
+
 function isSubscriptionNodeCacheKey(key) {
-    return typeof key === 'string'
-        && (
-            key.startsWith(`${CACHE_CONFIG.KEY_PREFIX}subscription_`)
-            || key.startsWith(`${CACHE_CONFIG.KEY_PREFIX}subscription_url_`)
-        );
+    return (
+        typeof key === 'string' &&
+        (key.startsWith(`${CACHE_CONFIG.KEY_PREFIX}subscription_`) ||
+            key.startsWith(`${CACHE_CONFIG.KEY_PREFIX}subscription_url_`))
+    );
 }
 
 /**
@@ -82,23 +145,44 @@ export async function getCache(storageAdapter, cacheKey) {
  * @param {string[]} sources - 来源订阅名称列表
  * @returns {Promise<boolean>}
  */
-export async function setCache(storageAdapter, cacheKey, nodes, sources = []) {
+export async function setCache(storageAdapter, cacheKey, nodes, sources = [], flags = null) {
     try {
-        const nodeCount = nodes.split('\n').filter(line => line.trim()).length;
+        const nodeCount = nodes.split('\n').filter((line) => line.trim()).length;
+        if (isLikelyPartialAggregateNodeList(nodes)) {
+            console.warn(
+                `[Cache] Refusing to cache a likely partial aggregate node list for ${cacheKey}`
+            );
+            return false;
+        }
+        const existing = await storageAdapter.get(cacheKey);
+        const existingNodeCount =
+            existing?.nodeCount ||
+            String(existing?.nodes || '')
+                .split('\n')
+                .filter((line) => line.trim()).length;
         if (nodeCount === 0) {
-            const existing = await storageAdapter.get(cacheKey);
-            const existingNodeCount = existing?.nodeCount || String(existing?.nodes || '').split('\n').filter(line => line.trim()).length;
             if (existingNodeCount > 0) {
-                console.warn(`[Cache] Refusing to overwrite non-empty cache ${cacheKey} with empty node list`);
+                console.warn(
+                    `[Cache] Refusing to overwrite non-empty cache ${cacheKey} with empty node list`
+                );
                 return false;
             }
+        }
+        if (isSuspiciousNodeCountDrop(existingNodeCount, nodeCount)) {
+            console.warn(
+                `[Cache] Refusing to overwrite cache ${cacheKey} after suspicious node-count drop (${existingNodeCount} -> ${nodeCount})`
+            );
+            return false;
         }
 
         const cacheEntry = {
             nodes,
             timestamp: Date.now(),
             nodeCount,
-            sources
+            sources,
+            // 记录生成这份缓存时的行为开关（目前只有“流量/到期伪节点”），
+            // 命中缓存时与当前设置比对，避免关掉开关后仍返回旧伪节点。
+            ...(flags ? { flags } : {}),
         };
 
         // 计算 TTL（秒），使用 MAX_AGE 作为过期时间
@@ -107,13 +191,12 @@ export async function setCache(storageAdapter, cacheKey, nodes, sources = []) {
         // 尝试使用 KV 原生 TTL
         if (storageAdapter.kv && typeof storageAdapter.kv.put === 'function') {
             await storageAdapter.kv.put(cacheKey, JSON.stringify(cacheEntry), {
-                expirationTtl: ttlSeconds
+                expirationTtl: ttlSeconds,
             });
         } else {
             // 降级：使用普通 put（无 TTL）
             await storageAdapter.put(cacheKey, cacheEntry);
         }
-
 
         return true;
     } catch (error) {
@@ -133,14 +216,16 @@ export function triggerBackgroundRefresh(context, refreshFn) {
         const refreshPromise = Promise.race([
             refreshFn(),
             new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('Background refresh timeout')), CACHE_CONFIG.BACKGROUND_REFRESH_TIMEOUT)
-            )
-        ]).catch(error => {
+                setTimeout(
+                    () => reject(new Error('Background refresh timeout')),
+                    CACHE_CONFIG.BACKGROUND_REFRESH_TIMEOUT
+                )
+            ),
+        ]).catch((error) => {
             console.warn('[Cache] Background refresh failed:', error.message);
         });
 
         context.waitUntil(refreshPromise);
-
     } else {
         // 降级：不等待刷新完成
         console.warn('[Cache] waitUntil not available, skipping background refresh');
@@ -157,7 +242,7 @@ export function createCacheHeaders(status, nodeCount) {
     return {
         'X-Cache-Status': status,
         'X-Node-Count': String(nodeCount),
-        'X-Cache-Time': new Date().toISOString()
+        'X-Cache-Time': new Date().toISOString(),
     };
 }
 
@@ -222,7 +307,7 @@ export async function clearAllNodeCaches(storageAdapter, options = {}) {
                 // 使用适配器的 list 方法（KVStorageAdapter 或 D1StorageAdapter）
                 // 注意：适配器的 list 方法接受 prefix 字符串参数
                 const result = await storageAdapter.list(CACHE_CONFIG.KEY_PREFIX);
-                keys = Array.isArray(result) ? result : (result.keys || []);
+                keys = Array.isArray(result) ? result : result.keys || [];
                 cursor = null; // 适配器可能不支持分页，一次性返回所有
                 listComplete = true;
             } else {
@@ -232,7 +317,7 @@ export async function clearAllNodeCaches(storageAdapter, options = {}) {
 
             // 删除缓存
             for (const keyInfo of keys) {
-                const key = typeof keyInfo === 'string' ? keyInfo : (keyInfo.name || keyInfo);
+                const key = typeof keyInfo === 'string' ? keyInfo : keyInfo.name || keyInfo;
                 if (preserveKeys.has(key)) {
                     skipped++;
                     continue;
@@ -254,7 +339,6 @@ export async function clearAllNodeCaches(storageAdapter, options = {}) {
                 cursor = null;
             }
         } while (cursor);
-
 
         return { cleared, failed, skipped };
     } catch (error) {

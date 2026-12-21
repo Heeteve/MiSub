@@ -6,7 +6,17 @@
 import { urlToClashProxy, urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
 import { groupNodeLinesByRegion } from './region-groups.js';
-import { POLICY_GROUPS, getBuiltinRules, getRemoteProviderDefinitions, DEFAULT_SELECT_GROUP, DEFAULT_RELAY_GROUP, pruneProxyGroups } from './builtin-rules-provider.js';
+import {
+    POLICY_GROUPS,
+    getBuiltinRules,
+    getRemoteProviderDefinitions,
+    getSingboxDnsRuleSet,
+    DEFAULT_SELECT_GROUP,
+    DEFAULT_RELAY_GROUP,
+    pruneProxyGroups,
+} from './builtin-rules-provider.js';
+import { buildSingboxDnsConfig, DNS_PROXY_GROUP, SINGBOX_CN_RULE_SET } from './safe-dns.js';
+import { SINGBOX_SNIFF_RULE } from './sniffing-config.js';
 
 function cleanControlChars(str) {
     if (typeof str !== 'string') return str;
@@ -17,13 +27,70 @@ function cleanControlChars(str) {
 function sanitizeName(name) {
     if (!name) return 'Untitled';
     let safe = cleanControlChars(name);
-    safe = safe.replace(/\s+/g, ' ').replace(/[\r\n\t]/g, ' ').trim();
+    safe = safe
+        .replace(/\s+/g, ' ')
+        .replace(/[\r\n\t]/g, ' ')
+        .trim();
     return safe || 'Untitled';
 }
 
 function parsePort(port) {
     const num = Number.parseInt(String(port), 10);
     return Number.isFinite(num) ? num : undefined;
+}
+
+// sing-box 的传输类型只有 http / ws / grpc / quic / httpupgrade，TCP（默认）不输出 transport。
+// 写成 type: 'tcp' 或 'h2' 会让 sing-box 在启动时拒绝整份配置。
+const SINGBOX_TRANSPORT_TYPES = new Set([
+    'http',
+    'ws',
+    'grpc',
+    'quic',
+    'httpupgrade',
+    'xhttp',
+]);
+
+/**
+ * 按 Clash 的 network 字段填充 sing-box 的 transport。
+ * @returns {boolean} false 表示这种传输方式 sing-box 不支持，调用方应丢弃该节点
+ */
+function buildV2RayTransport(outbound, proxy) {
+    const network = String(proxy.network || 'tcp').toLowerCase();
+    if (!network || network === 'tcp') return true;
+    // h2 是 Clash 的叫法，sing-box 里对应 http
+    const transportType = network === 'h2' ? 'http' : network;
+    if (!SINGBOX_TRANSPORT_TYPES.has(transportType)) return false;
+
+    outbound.transport = { type: transportType };
+    const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
+    if (transportType === 'ws' && wsOpts) {
+        if (wsOpts.path) outbound.transport.path = wsOpts.path;
+        if (wsOpts.headers?.Host) outbound.transport.headers = { Host: wsOpts.headers.Host };
+    }
+    const grpcOpts = proxy['grpc-opts'] || proxy.grpcOpts;
+    if (transportType === 'grpc' && grpcOpts?.['grpc-service-name']) {
+        outbound.transport.service_name = grpcOpts['grpc-service-name'];
+    }
+    const httpOpts = proxy['h2-opts'] || proxy.h2Opts || proxy['http-opts'] || proxy.httpOpts;
+    if (transportType === 'http' && httpOpts) {
+        if (httpOpts.path) outbound.transport.path = httpOpts.path;
+        if (httpOpts.host) {
+            outbound.transport.host = Array.isArray(httpOpts.host)
+                ? httpOpts.host
+                : [httpOpts.host];
+        }
+    }
+    if (transportType === 'xhttp') {
+        const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
+        if (xhttpOpts?.path) outbound.transport.path = xhttpOpts.path;
+        if (xhttpOpts?.host) {
+            outbound.transport.host = Array.isArray(xhttpOpts.host)
+                ? xhttpOpts.host
+                : [xhttpOpts.host];
+        }
+        if (xhttpOpts?.mode) outbound.transport.mode = xhttpOpts.mode;
+    }
+    return true;
 }
 
 function buildOutbound(proxy) {
@@ -67,53 +134,38 @@ function buildOutbound(proxy) {
         if (proxy.tls || proxy.sni || proxy.servername || proxy['skip-cert-verify']) {
             outbound.tls = {
                 enabled: true,
-                server_name: proxy.sni || proxy.servername || server
+                server_name: proxy.sni || proxy.servername || server,
             };
             if (proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true) {
                 outbound.tls.insecure = true;
             }
         }
-        outbound.transport = {
-            type: proxy.network === 'ws' ? 'ws' : 'tcp'
-        };
-        if (proxy['ws-opts']?.path || proxy.wsOpts?.path) {
-            outbound.transport.path = proxy['ws-opts']?.path || proxy.wsOpts?.path;
-        }
-        const host = proxy['ws-opts']?.headers?.Host || proxy.wsOpts?.headers?.Host;
-        if (host) outbound.transport.headers = { Host: host };
+        if (!buildV2RayTransport(outbound, proxy)) return null;
     } else if (type === 'vless') {
         outbound.type = 'vless';
         outbound.server = server;
         outbound.server_port = port;
         outbound.uuid = proxy.uuid || '';
-        if (proxy.network) {
-            outbound.transport = { type: proxy.network };
-            if (proxy.network === 'ws') {
-                const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
-                if (wsOpts?.path) outbound.transport.path = wsOpts.path;
-                if (wsOpts?.headers?.Host) outbound.transport.headers = { Host: wsOpts.headers.Host };
-            } else if (proxy.network === 'grpc') {
-                const grpcOpts = proxy['grpc-opts'] || proxy.grpcOpts;
-                if (grpcOpts?.['grpc-service-name']) outbound.transport.service_name = grpcOpts['grpc-service-name'];
-            } else if (proxy.network === 'xhttp') {
-                const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
-                if (xhttpOpts?.path) outbound.transport.path = xhttpOpts.path;
-                if (xhttpOpts?.host) outbound.transport.host = xhttpOpts.host;
-                if (xhttpOpts?.mode) outbound.transport.mode = xhttpOpts.mode;
-            }
-        }
+        if (!buildV2RayTransport(outbound, proxy)) return null;
         if (proxy.flow) outbound.flow = proxy.flow;
-        if (proxy.reality_opts || proxy['reality-opts']) {
-            const reality = proxy.reality_opts || proxy['reality-opts'];
+        const reality = proxy.reality_opts || proxy['reality-opts'];
+        // vless 的 TLS 不只来自 Reality：普通 tls 节点也必须显式 enabled，
+        // 否则 sing-box 视为未启用 TLS，节点会静默连不上。
+        if (reality || proxy.tls) {
             outbound.tls = {
                 enabled: true,
                 server_name: proxy.sni || proxy.servername || server,
-                utls: { enabled: true, fingerprint: proxy['client-fingerprint'] || 'chrome' },
-                reality: {
-                    enabled: true,
-                    public_key: reality['public-key'] || reality.public_key,
-                    short_id: reality['short-id'] || reality.short_id
-                }
+            };
+        }
+        if (reality) {
+            outbound.tls.utls = {
+                enabled: true,
+                fingerprint: proxy['client-fingerprint'] || 'chrome',
+            };
+            outbound.tls.reality = {
+                enabled: true,
+                public_key: reality['public-key'] || reality.public_key,
+                short_id: reality['short-id'] || reality.short_id,
             };
         }
     } else if (type === 'trojan') {
@@ -123,14 +175,14 @@ function buildOutbound(proxy) {
         outbound.password = proxy.password || '';
         outbound.tls = {
             enabled: true,
-            server_name: proxy.sni || proxy.servername || server
+            server_name: proxy.sni || proxy.servername || server,
         };
         if (proxy.network === 'ws') {
             const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
             outbound.transport = {
                 type: 'ws',
                 path: wsOpts?.path || '/',
-                headers: wsOpts?.headers || {}
+                headers: wsOpts?.headers || {},
             };
         }
     } else if (type === 'hysteria2' || type === 'hy2') {
@@ -140,7 +192,7 @@ function buildOutbound(proxy) {
         outbound.password = proxy.password || '';
         outbound.tls = {
             enabled: true,
-            server_name: proxy.sni || proxy.servername || server
+            server_name: proxy.sni || proxy.servername || server,
         };
     } else if (type === 'tuic') {
         outbound.type = 'tuic';
@@ -149,19 +201,23 @@ function buildOutbound(proxy) {
         outbound.uuid = proxy.uuid || '';
         outbound.password = proxy.password || '';
 
-        const congestionControl = proxy['congestion-controller'] || proxy['congestion-control'] || proxy.congestion;
+        const congestionControl =
+            proxy['congestion-controller'] || proxy['congestion-control'] || proxy.congestion;
         if (congestionControl) outbound.congestion_control = congestionControl;
-        if (proxy['udp-relay-mode']) outbound.udp_relay_mode = proxy['udp-relay-mode'];
-        if (proxy['udp-over-stream'] !== undefined) outbound.udp_over_stream = Boolean(proxy['udp-over-stream']);
+        // sing-box TUIC schema has no udp_relay_mode field; do not emit Clash-only option.
+        if (proxy['udp-over-stream'] !== undefined)
+            outbound.udp_over_stream = Boolean(proxy['udp-over-stream']);
         if (proxy['zero-rtt-handshake'] !== undefined || proxy['reduce-rtt'] !== undefined) {
-            outbound.zero_rtt_handshake = Boolean(proxy['zero-rtt-handshake'] ?? proxy['reduce-rtt']);
+            outbound.zero_rtt_handshake = Boolean(
+                proxy['zero-rtt-handshake'] ?? proxy['reduce-rtt']
+            );
         }
         if (proxy.heartbeat) outbound.heartbeat = String(proxy.heartbeat);
         if (proxy.network) outbound.network = proxy.network;
 
         outbound.tls = {
             enabled: true,
-            server_name: proxy.sni || proxy.servername || server
+            server_name: proxy.sni || proxy.servername || server,
         };
         if (proxy.alpn) outbound.tls.alpn = Array.isArray(proxy.alpn) ? proxy.alpn : [proxy.alpn];
     } else if (type === 'anytls') {
@@ -171,20 +227,14 @@ function buildOutbound(proxy) {
         outbound.password = proxy.password || '';
         outbound.tls = {
             enabled: true,
-            server_name: proxy.sni || proxy.servername || server
+            server_name: proxy.sni || proxy.servername || server,
         };
-    } else if (type === 'snell') {
-        outbound.type = 'snell';
-        outbound.server = server;
-        outbound.server_port = port;
-        outbound.psk = proxy.psk || proxy.password || '';
-        if (proxy.version) outbound.version = Number(proxy.version);
     } else if (type === 'wireguard') {
         outbound.type = 'wireguard';
         outbound.server = server;
         outbound.server_port = port;
         outbound.private_key = proxy['private-key'] || '';
-        outbound.local_address = Array.isArray(proxy.ip) ? proxy.ip : (proxy.ip ? [proxy.ip] : []);
+        outbound.local_address = Array.isArray(proxy.ip) ? proxy.ip : proxy.ip ? [proxy.ip] : [];
         outbound.peer_public_key = proxy['public-key'] || '';
         outbound.pre_shared_key = proxy['preshared-key'] || '';
         outbound.reserved = proxy.reserved;
@@ -194,10 +244,11 @@ function buildOutbound(proxy) {
         outbound.server_port = port;
         if (proxy.username) outbound.username = proxy.username;
         if (proxy.password) outbound.password = proxy.password;
-        if (type === 'https') {
+        if (type === 'https' || proxy.tls || proxy.sni || proxy.servername) {
             outbound.tls = {
                 enabled: true,
-                server_name: proxy.sni || proxy.servername || server
+                server_name: proxy.sni || proxy.servername || server,
+                insecure: proxy['skip-cert-verify'] === true || proxy.skipCertVerify === true,
             };
         }
     } else if (type === 'socks5' || type === 'socks5-tls') {
@@ -209,7 +260,7 @@ function buildOutbound(proxy) {
         if (type === 'socks5-tls') {
             outbound.tls = {
                 enabled: true,
-                server_name: proxy.sni || proxy.servername || server
+                server_name: proxy.sni || proxy.servername || server,
             };
         }
     } else {
@@ -221,7 +272,10 @@ function buildOutbound(proxy) {
         outbound.tls.enabled = true;
         outbound.tls.insecure = true;
     }
-    if ((proxy.sni || proxy.servername) && (type !== 'ss' && type !== 'shadowsocks' || proxy.tls || outbound.tls?.enabled)) {
+    if (
+        (proxy.sni || proxy.servername) &&
+        ((type !== 'ss' && type !== 'shadowsocks') || proxy.tls || outbound.tls?.enabled)
+    ) {
         outbound.tls = outbound.tls || {};
         outbound.tls.server_name = proxy.sni || proxy.servername;
     }
@@ -237,21 +291,20 @@ function buildOutbound(proxy) {
     return outbound;
 }
 
-
 export function generateBuiltinSingboxConfig(nodeList, options = {}) {
     const {
         managedConfigUrl = '',
         skipCertVerify = false,
         enableUdp = false,
         enableTfo = false,
-        ruleLevel = 'std'
+        ruleLevel = 'std',
     } = options;
 
     const cleanedNodeList = cleanControlChars(nodeList);
     const nodeUrls = cleanedNodeList
         .split('\n')
-        .map(line => line.trim())
-        .filter(line => line && !line.startsWith('#'));
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
 
     const outbounds = [];
     const usedNames = new Map();
@@ -261,7 +314,7 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
 
     // 应用 UDP 开关
     // (已在 urlsToClashProxies 中全局处理)
-    
+
     for (const clashProxy of proxies) {
         const baseName = sanitizeName(clashProxy.name);
         clashProxy.name = getUniqueName(baseName, usedNames);
@@ -273,7 +326,7 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
         }
     }
 
-    const proxyOutboundTags = outbounds.map(item => item.tag);
+    const proxyOutboundTags = outbounds.map((item) => item.tag);
     if (outbounds.length === 0) {
         outbounds.push({ tag: 'DIRECT', type: 'direct' });
     }
@@ -288,74 +341,94 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
         const chainOutbounds = nodeEntries.map(({ tag, outbound }) => ({
             ...outbound,
             tag: `🔗 链式代理 - ${tag}`,
-            detour: '入口节点'
+            detour: '入口节点',
         }));
-        const chainTags = chainOutbounds.map(outbound => outbound.tag);
+        const chainTags = chainOutbounds.map((outbound) => outbound.tag);
         outbounds.push(...chainOutbounds);
-        proxyGroups = proxyGroups.map(group => {
-            if (group.name === '🔗 链式代理') {
-                return {
-                    ...group,
-                    // Sing-box 通过 detour 表达链式出站。保持上一版可用结构：
-                    // “链式代理”直接选择带 detour 的落地副本；同时隐藏“落地节点”分组。
-                    type: 'select',
-                    proxies: chainTags
-                };
-            }
-            if (group.name === '落地节点') {
-                return null;
-            }
-            return group;
-        }).filter(Boolean);
+        proxyGroups = proxyGroups
+            .map((group) => {
+                if (group.name === '🔗 链式代理') {
+                    return {
+                        ...group,
+                        // Sing-box 通过 detour 表达链式出站。保持上一版可用结构：
+                        // “链式代理”直接选择带 detour 的落地副本；同时隐藏“落地节点”分组。
+                        type: 'select',
+                        proxies: chainTags,
+                    };
+                }
+                if (group.name === '落地节点') {
+                    return null;
+                }
+                return group;
+            })
+            .filter(Boolean);
         proxyGroups = pruneProxyGroups(proxyGroups, outbounds);
     }
 
     // 将抽象分组转换为 Sing-Box Outbounds
-    const groupOutbounds = proxyGroups.map(group => {
+    const groupOutbounds = proxyGroups.map((group) => {
         let type = 'selector';
         if (group.type === 'url-test') type = 'urltest';
         if (group.type === 'fallback') type = 'urltest'; // Sing-Box 暂时映射为 urltest
-        
+
         return {
             tag: group.name,
             type: type,
             outbounds: group.proxies,
-            ...(type === 'urltest' ? { 
-                url: 'http://www.gstatic.com/generate_204', 
-                interval: '10m',
-                tolerance: 50 
-            } : {})
+            ...(type === 'urltest'
+                ? {
+                      url: 'http://www.gstatic.com/generate_204',
+                      interval: '10m',
+                      tolerance: 50,
+                  }
+                : {}),
         };
     });
 
     // 从统一规则库获取分流规则
-    const rawRules = getBuiltinRules(levelKey, 'singbox');
-    
+    const rawRules = getBuiltinRules(levelKey, 'singbox', options);
+
     // 提取远程 Rule Set 定义 (Sing-Box 格式)
-    const ruleSetsMap = getRemoteProviderDefinitions('singbox', rawRules);
-    const ruleSets = Object.values(ruleSetsMap);
+    const ruleSetsMap = getRemoteProviderDefinitions('singbox', rawRules, options);
+    const ruleSets = [
+        getSingboxDnsRuleSet(options),
+        ...Object.values(ruleSetsMap).filter((ruleSet) => ruleSet.tag !== SINGBOX_CN_RULE_SET),
+    ];
+
+    const dnsConfig = buildSingboxDnsConfig(options.customDnsOverride || '', {
+        mode: options.dnsMode,
+        proxyGroup: DNS_PROXY_GROUP,
+    });
+
+    // 国内 DNS 服务器 IP 直连（DNS 本身不再 detour 到 DIRECT，见 safe-dns.js），
+    // 保证国内域名解析走直连、不经过代理。
+    const domesticDnsIps = (dnsConfig.servers || [])
+        .filter((s) => String(s.tag || '').startsWith('dns-cn-'))
+        .map((s) => s.server)
+        .filter(Boolean);
 
     // 转换路由规则：将中间对象映射为 Sing-Box 语法
+    // （首条为域名嗅探；国内域名直连由规则集内的 RULE-SET,CN_DOMAIN/DOMAIN-SUFFIX,cn
+    // 在 GEOIP 之前承载，不再在末尾追加兜底 .cn 规则，保证与其它平台的分流顺序一致）
     const routeRules = [
-        { ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], outbound: 'DIRECT' },
+        SINGBOX_SNIFF_RULE,
+        {
+            ip_cidr: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+            outbound: 'DIRECT',
+        },
+        ...(domesticDnsIps.length
+            ? [{ ip_cidr: domesticDnsIps.map((ip) => `${ip}/32`), outbound: 'DIRECT' }]
+            : []),
         { domain_suffix: ['localhost'], outbound: 'DIRECT' },
-        ...rawRules.map(r => {
+        ...rawRules.map((r) => {
             if (r.type === 'rule_set') return { rule_set: [r.tag], outbound: r.outbound };
             return r; // 已经是 Sing-Box 格式的普通规则
         }),
-        { domain_suffix: ['cn'], outbound: 'DIRECT' }
     ];
 
     const config = {
         log: { level: 'info' },
-        dns: {
-            strategy: 'prefer_ipv4',
-            servers: [
-                { tag: 'dns-ali', type: 'udp', server: '223.5.5.5', server_port: 53, detour: 'DIRECT' },
-                { tag: 'dns-google', type: 'udp', server: '8.8.8.8', server_port: 53, detour: DEFAULT_SELECT_GROUP },
-                { tag: 'doh-cloudflare', type: 'https', server: '1.1.1.1', server_port: 443, path: '/dns-query', detour: DEFAULT_SELECT_GROUP }
-            ]
-        },
+        dns: dnsConfig,
         inbounds: [
             {
                 type: 'tun',
@@ -363,21 +436,22 @@ export function generateBuiltinSingboxConfig(nodeList, options = {}) {
                 address: ['172.19.0.1/30'],
                 auto_route: true,
                 strict_route: true,
-                stack: 'mixed'
-            }
+                stack: 'mixed',
+            },
         ],
         outbounds: [
             { tag: 'DIRECT', type: 'direct' },
             { tag: 'REJECT', type: 'block' },
             ...outbounds,
-            ...groupOutbounds
+            ...groupOutbounds,
         ],
         route: {
             auto_detect_interface: true,
+            default_domain_resolver: dnsConfig.servers[0]?.tag || 'dns-cn-1',
             final: levelKey === 'RELAY' ? DEFAULT_RELAY_GROUP : DEFAULT_SELECT_GROUP,
             rule_set: ruleSets,
-            rules: routeRules
-        }
+            rules: routeRules,
+        },
     };
 
     return JSON.stringify(config, null, 2) + '\n';
