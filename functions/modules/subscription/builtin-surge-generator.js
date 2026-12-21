@@ -3,13 +3,20 @@
  * 不依赖外部 SubConverter，直接将节点 URL 转换为 Surge 配置
  * 严格遵循 Surge 官方文档 https://manual.nssurge.com/policy/proxy.html
  *
- * 支持协议：SS、VMess、Trojan、Snell、TUIC、Hysteria2、AnyTLS、WireGuard、HTTP(S)、SOCKS5
- * 注意：Surge 不支持 VLESS 协议，VLESS 节点会被跳过
+ * 支持协议：SS、VMess、VLESS、Trojan、Snell、TUIC、Hysteria2、AnyTLS、WireGuard、HTTP(S)、SOCKS5
+ * 注意：VLESS 需 Surge iOS 6.0.0+ / Mac 6.12.0+
  */
 
 import { urlToClashProxy, urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
-import { POLICY_GROUPS, getBuiltinRules, getRemoteProviderDefinitions, DEFAULT_SELECT_GROUP, DEFAULT_RELAY_GROUP, pruneProxyGroups } from './builtin-rules-provider.js';
+import {
+    POLICY_GROUPS,
+    getBuiltinRules,
+    getRemoteProviderDefinitions,
+    DEFAULT_SELECT_GROUP,
+    DEFAULT_RELAY_GROUP,
+    pruneProxyGroups,
+} from './builtin-rules-provider.js';
 
 /**
  * 清理字符串中的控制字符（保留换行和制表符）
@@ -67,7 +74,6 @@ function clashProxyToSurgeResult(proxy) {
 
     const name = sanitizeNodeName(proxy.name);
     const type = (proxy.type || '').toLowerCase();
-    if (type === 'vless') return null;
 
     const server = proxy.server;
     const port = proxy.port;
@@ -131,6 +137,46 @@ function clashProxyToSurgeResult(proxy) {
         }
         // TLS 通用参数
         appendTlsParams(parts, proxy);
+    } else if (type === 'vless') {
+        // 格式: name = vless, server, port, username=uuid, ... (Surge iOS 6.0.0+ / Mac 6.12.0+)
+        parts.push(`${name} = vless`);
+        parts.push(server);
+        parts.push(String(port));
+        parts.push(`username=${proxy.uuid || ''}`);
+        if (proxy.flow) {
+            parts.push(`flow=${proxy.flow}`);
+        }
+        if (proxy.encryption && proxy.encryption !== 'none') {
+            parts.push(`encryption=${surgeQuote(proxy.encryption)}`);
+        }
+        const realityOpts = proxy['reality-opts'] || proxy.realityOpts;
+        const hasReality = Boolean(realityOpts?.['public-key']);
+        if (hasReality) {
+            parts.push(`reality-public-key=${realityOpts['public-key']}`);
+            if (realityOpts['short-id']) {
+                parts.push(`reality-short-id=${realityOpts['short-id']}`);
+            }
+        } else if (proxy.tls) {
+            parts.push('tls=true');
+        }
+        if (proxy.network === 'ws') {
+            parts.push('ws=true');
+            const wsOpts = proxy['ws-opts'] || proxy.wsOpts;
+            if (wsOpts?.path) parts.push(`ws-path=${wsOpts.path}`);
+            if (wsOpts?.headers?.Host) parts.push(`ws-headers=Host:${wsOpts.headers.Host}`);
+        } else if (proxy.network === 'grpc') {
+            parts.push('grpc=true');
+            const grpcOpts = proxy['grpc-opts'] || proxy.grpcOpts;
+            if (grpcOpts?.['grpc-service-name']) {
+                parts.push(`grpc-service-name=${grpcOpts['grpc-service-name']}`);
+            }
+        } else if (proxy.network === 'xhttp') {
+            parts.push('xhttp=true');
+            const xhttpOpts = proxy['xhttp-opts'] || proxy.xhttpOpts;
+            if (xhttpOpts?.path) parts.push(`xhttp-path=${xhttpOpts.path}`);
+            if (xhttpOpts?.host) parts.push(`xhttp-host=${xhttpOpts.host}`);
+        }
+        appendTlsParams(parts, proxy);
     } else if (type === 'trojan') {
         // 格式: name = trojan, server, port, password=xxx
         parts.push(`${name} = trojan`);
@@ -165,6 +211,10 @@ function clashProxyToSurgeResult(proxy) {
             parts.push(`port-hopping-interval=${proxy['port-hopping-interval']}`);
         }
         // TLS 通用参数
+        // Salamander 混淆 (Surge 用 salamander-password 表达, Mac 6.4.4+ / iOS 5.17.0+)
+        if (String(proxy.obfs || '').toLowerCase() === 'salamander' && proxy['obfs-password']) {
+            parts.push('salamander-password=' + surgeQuote(proxy['obfs-password']));
+        }
         appendTlsParams(parts, proxy);
     } else if (type === 'tuic') {
         // 格式: name = tuic, server, port, token=xxx
@@ -262,14 +312,15 @@ function clashProxyToSurgeResult(proxy) {
     if (proxy['shadow-tls-password']) {
         parts.push(`shadow-tls-password=${proxy['shadow-tls-password']}`);
         if (proxy['shadow-tls-sni']) parts.push(`shadow-tls-sni=${proxy['shadow-tls-sni']}`);
-        if (proxy['shadow-tls-version']) parts.push(`shadow-tls-version=${proxy['shadow-tls-version']}`);
+        if (proxy['shadow-tls-version'])
+            parts.push(`shadow-tls-version=${proxy['shadow-tls-version']}`);
     }
 
     // TCP Fast Open
     if (proxy.tfo) {
         // 大多数协议在 Surge 中支持 tfo=true
         // 注意：Snell 已经在上面单独处理过了，这里加一个判断避免重复
-        if (type !== 'snell' && !parts.some(p => p.startsWith('tfo='))) {
+        if (type !== 'snell' && !parts.some((p) => p.startsWith('tfo='))) {
             parts.push('tfo=true');
         }
     }
@@ -298,12 +349,27 @@ function buildWireGuardResult(name, proxy) {
     }
 
     // self-ip（本地隧道地址）
+    // if (proxy.ip) {
+    //     const ips = Array.isArray(proxy.ip) ? proxy.ip : [proxy.ip];
+    //     const ipv4 = ips.find(ip => !ip.includes(':'));
+    //     const ipv6 = ips.find(ip => ip.includes(':'));
+    //     if (ipv4) wgLines.push(`self-ip = ${ipv4}`);
+    //     if (ipv6) wgLines.push(`self-ip-v6 = ${ipv6}`);
+    // }
     if (proxy.ip) {
-        const ips = Array.isArray(proxy.ip) ? proxy.ip : [proxy.ip];
-        const ipv4 = ips.find(ip => !ip.includes(':'));
-        const ipv6 = ips.find(ip => ip.includes(':'));
-        if (ipv4) wgLines.push(`self-ip = ${ipv4}`);
-        if (ipv6) wgLines.push(`self-ip-v6 = ${ipv6}`);
+        const ipv4 = Array.isArray(proxy.ip) ? proxy.ip.find((ip) => !ip.includes(':')) : proxy.ip;
+
+        if (ipv4) {
+            wgLines.push(`self-ip = ${ipv4}`);
+        }
+    }
+
+    if (proxy.ipv6) {
+        const ipv6 = Array.isArray(proxy.ipv6) ? proxy.ipv6.find(Boolean) : proxy.ipv6;
+
+        if (ipv6) {
+            wgLines.push(`self-ip-v6 = ${ipv6}`);
+        }
     }
 
     // DNS 服务器
@@ -326,7 +392,9 @@ function buildWireGuardResult(name, proxy) {
     }
     // allowed-ips
     const allowedIps = proxy['allowed-ips']
-        ? (Array.isArray(proxy['allowed-ips']) ? proxy['allowed-ips'].join(', ') : proxy['allowed-ips'])
+        ? Array.isArray(proxy['allowed-ips'])
+            ? proxy['allowed-ips'].join(', ')
+            : proxy['allowed-ips']
         : '0.0.0.0/0, ::/0';
     peerParts.push(`allowed-ips = "${allowedIps}"`);
     // endpoint
@@ -351,7 +419,7 @@ function buildWireGuardResult(name, proxy) {
 
     return {
         proxyLine,
-        wireguardSection: wgLines.join('\n')
+        wireguardSection: wgLines.join('\n'),
     };
 }
 
@@ -387,14 +455,14 @@ export function generateBuiltinSurgeConfig(nodeList, options = {}) {
         skipCertVerify = false,
         enableUdp = false,
         enableTfo = false,
-        ruleLevel = 'std'
+        ruleLevel = 'std',
     } = options;
 
     const cleanedNodeList = cleanControlChars(nodeList);
     const nodeUrls = cleanedNodeList
         .split('\n')
-        .map(line => line.trim())
-        .filter(line => line && !line.startsWith('#'));
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
 
     const results = [];
     const proxyNames = [];
@@ -404,7 +472,7 @@ export function generateBuiltinSurgeConfig(nodeList, options = {}) {
 
     // 应用 UDP 开关
     // (已在 urlsToClashProxies 中全局处理)
-    
+
     for (const clashProxy of proxies) {
         const result = clashProxyToSurgeResult(clashProxy);
         if (result) {
@@ -423,11 +491,18 @@ export function generateBuiltinSurgeConfig(nodeList, options = {}) {
         const uniqueName = getUniqueName(baseName, usedNames);
         if (uniqueName !== baseName) {
             const updatedResult = { ...results[i] };
-            updatedResult.proxyLine = results[i].proxyLine.replace(`${baseName} = `, `${uniqueName} = `);
+            updatedResult.proxyLine = results[i].proxyLine.replace(
+                `${baseName} = `,
+                `${uniqueName} = `
+            );
             if (updatedResult.wireguardSection) {
-                updatedResult.wireguardSection = results[i].wireguardSection
-                    .replace(new RegExp(`WG_${escapeRegExp(baseName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_'))}`, 'g'),
-                        `WG_${uniqueName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_')}`);
+                updatedResult.wireguardSection = results[i].wireguardSection.replace(
+                    new RegExp(
+                        `WG_${escapeRegExp(baseName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_'))}`,
+                        'g'
+                    ),
+                    `WG_${uniqueName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, '_')}`
+                );
             }
             finalResults.push(updatedResult);
             finalProxyNames.push(uniqueName);
@@ -441,11 +516,15 @@ export function generateBuiltinSurgeConfig(nodeList, options = {}) {
         return `[General]\nloglevel = notify\n\n[Proxy]\nDIRECT = direct\n\n[Proxy Group]\n\n[Rule]\nFINAL,DIRECT\n`;
     }
 
-    const finalProxyLines = finalResults.map(r => r.proxyLine);
-    const wireguardSections = finalResults.filter(r => r.wireguardSection).map(r => r.wireguardSection);
+    const finalProxyLines = finalResults.map((r) => r.proxyLine);
+    const wireguardSections = finalResults
+        .filter((r) => r.wireguardSection)
+        .map((r) => r.wireguardSection);
 
     const sections = [];
-    const managedLine = managedConfigUrl ? `#!MANAGED-CONFIG ${managedConfigUrl} interval=${interval} strict=false\n\n` : '';
+    const managedLine = managedConfigUrl
+        ? `#!MANAGED-CONFIG ${managedConfigUrl} interval=${interval} strict=false\n\n`
+        : '';
 
     sections.push(`${managedLine}[General]
 loglevel = notify
@@ -456,44 +535,55 @@ dns-server = 119.29.29.29, 223.5.5.5, system`);
 
     const levelKey = (ruleLevel || 'std').toUpperCase();
     const policyFactory = POLICY_GROUPS[levelKey] || POLICY_GROUPS.STD;
-    
+
     // 构造带元数据的代理对象用于策略分组
     const proxiesForGrouping = finalProxyNames.map((name, index) => ({
         tag: name,
         name: name,
-        metadata: finalResults[index].clashProxy?.metadata || {}
+        metadata: finalResults[index].clashProxy?.metadata || {},
     }));
-    
+
     // 生成策略组
     let abstractGroups = policyFactory(proxiesForGrouping, options);
+    // 与其他内置生成器一致：剔除对不存在的分组 / 节点的引用，
+    // 否则 Surge 会因为未定义的策略组拒绝导入整份配置。
+    abstractGroups = pruneProxyGroups(abstractGroups, proxiesForGrouping);
     if (levelKey === 'RELAY') {
-        abstractGroups = abstractGroups.map(group => group.name === '🔗 链式代理'
-            ? { ...group, type: 'relay', proxies: ['入口节点', '落地节点'] }
-            : group
+        abstractGroups = abstractGroups.map((group) =>
+            group.name === '🔗 链式代理'
+                ? { ...group, type: 'relay', proxies: ['入口节点', '落地节点'] }
+                : group
         );
-        if (!abstractGroups.some(group => group.name === '落地节点')) {
-            const proxyNames = proxiesForGrouping.map(proxy => proxy.name);
-            abstractGroups.splice(abstractGroups.findIndex(group => group.name === '入口节点') + 1, 0, {
-                name: '落地节点',
-                type: 'select',
-                proxies: ['♻️ 自动选择', '👋 手动切换', 'DIRECT', ...proxyNames]
-            });
+        if (!abstractGroups.some((group) => group.name === '落地节点')) {
+            const proxyNames = proxiesForGrouping.map((proxy) => proxy.name);
+            abstractGroups.splice(
+                abstractGroups.findIndex((group) => group.name === '入口节点') + 1,
+                0,
+                {
+                    name: '落地节点',
+                    type: 'select',
+                    proxies: ['♻️ 自动选择', '👋 手动切换', 'DIRECT', ...proxyNames],
+                }
+            );
         }
     }
-    const proxyGroupLines = abstractGroups.map(group => {
+    const proxyGroupLines = abstractGroups.map((group) => {
         let type = group.type === 'url-test' ? 'url-test' : 'select';
         if (group.type === 'fallback') type = 'fallback';
         if (group.type === 'relay') type = 'relay';
-        
+
         const proxies = group.proxies.join(', ');
-        const extra = type === 'url-test' || type === 'fallback' ? ', url=http://www.gstatic.com/generate_204, interval=300, tolerance=50' : '';
+        const extra =
+            type === 'url-test' || type === 'fallback'
+                ? ', url=http://www.gstatic.com/generate_204, interval=300, tolerance=50'
+                : '';
         return `${group.name} = ${type}, ${proxies}${extra}`;
     });
 
     sections.push(`[Proxy Group]\n${proxyGroupLines.join('\n')}`);
 
     // Surge [Rule]
-    const builtinRuleLines = getBuiltinRules(levelKey, 'surge');
+    const builtinRuleLines = getBuiltinRules(levelKey, 'surge', options);
     const ruleLines = [
         '# 基础分流',
         'DOMAIN-SUFFIX,localhost,DIRECT',
@@ -502,7 +592,7 @@ dns-server = 119.29.29.29, 223.5.5.5, system`);
         'IP-CIDR,172.16.0.0/12,DIRECT',
         'IP-CIDR,192.168.0.0/16,DIRECT',
         ...builtinRuleLines,
-        `FINAL,${levelKey === 'RELAY' ? DEFAULT_RELAY_GROUP : DEFAULT_SELECT_GROUP},dns-failed`
+        `FINAL,${levelKey === 'RELAY' ? DEFAULT_RELAY_GROUP : DEFAULT_SELECT_GROUP},dns-failed`,
     ];
     sections.push(`[Rule]\n${ruleLines.filter(Boolean).join('\n')}`);
 

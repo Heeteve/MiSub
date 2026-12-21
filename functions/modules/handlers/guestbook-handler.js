@@ -4,12 +4,39 @@
  */
 
 import { StorageFactory } from '../../storage-adapter.js';
-import { createJsonResponse, createErrorResponse, JSON_BODY_LIMITS, readJsonWithLimit } from '../utils.js';
+import {
+    createJsonResponse,
+    createErrorResponse,
+    JSON_BODY_LIMITS,
+    readJsonWithLimit,
+} from '../utils.js';
 import { sendTgNotification } from '../notifications.js';
 import { KV_KEY_GUESTBOOK, KV_KEY_SETTINGS, DEFAULT_SETTINGS } from '../config.js';
 
 const GUESTBOOK_INDEX_KEY = `${KV_KEY_GUESTBOOK}_index`;
 const GUESTBOOK_ITEM_PREFIX = `${KV_KEY_GUESTBOOK}:item:`;
+const GUESTBOOK_TYPES = new Set(['general', 'feature', 'bug']);
+// 同一 IP 两次提交的最短间隔。Workers 各实例的内存互不共享，这是尽力而为的限速：
+// 拦得住单脚本连发，挡不住分布式刷量。
+const POST_COOLDOWN_MS = 15 * 1000;
+const MAX_COOLDOWN_ENTRIES = 5000;
+const lastPostAtByIp = new Map();
+
+function isWithinPostCooldown(clientIp, now = Date.now()) {
+    const lastPostAt = lastPostAtByIp.get(clientIp);
+    return lastPostAt !== undefined && now - lastPostAt < POST_COOLDOWN_MS;
+}
+
+function recordGuestbookPost(clientIp, now = Date.now()) {
+    if (lastPostAtByIp.size >= MAX_COOLDOWN_ENTRIES) {
+        lastPostAtByIp.forEach((postedAt, ip) => {
+            if (now - postedAt >= POST_COOLDOWN_MS) lastPostAtByIp.delete(ip);
+        });
+        // 清理后仍然装满，说明正在被刷：整体清空，宁可放过也不占内存
+        if (lastPostAtByIp.size >= MAX_COOLDOWN_ENTRIES) lastPostAtByIp.clear();
+    }
+    lastPostAtByIp.set(clientIp, now);
+}
 
 /**
  * 获取存储适配器实例
@@ -26,7 +53,9 @@ function getGuestbookItemKey(id) {
 async function loadGuestbookMessages(storageAdapter) {
     const index = await storageAdapter.get(GUESTBOOK_INDEX_KEY);
     if (Array.isArray(index) && index.length > 0) {
-        const entries = await Promise.all(index.map(id => storageAdapter.get(getGuestbookItemKey(id))));
+        const entries = await Promise.all(
+            index.map((id) => storageAdapter.get(getGuestbookItemKey(id)))
+        );
         return entries.filter(Boolean);
     }
 
@@ -46,7 +75,7 @@ async function persistGuestbookMessage(storageAdapter, message) {
 
 async function removeGuestbookMessage(storageAdapter, id) {
     const index = await storageAdapter.get(GUESTBOOK_INDEX_KEY);
-    const ids = Array.isArray(index) ? index.filter(item => item !== id) : [];
+    const ids = Array.isArray(index) ? index.filter((item) => item !== id) : [];
     await storageAdapter.put(GUESTBOOK_INDEX_KEY, ids);
     await storageAdapter.delete(getGuestbookItemKey(id));
 }
@@ -60,7 +89,7 @@ export async function handleGuestbookGet(env) {
         const storageAdapter = await getStorageAdapter(env);
         const [messages, settings] = await Promise.all([
             loadGuestbookMessages(storageAdapter),
-            storageAdapter.get(KV_KEY_SETTINGS).then(res => res || {})
+            storageAdapter.get(KV_KEY_SETTINGS).then((res) => res || {}),
         ]);
 
         const guestbookConfig = settings.guestbook || DEFAULT_SETTINGS.guestbook;
@@ -71,16 +100,16 @@ export async function handleGuestbookGet(env) {
                 success: false,
                 message: '留言板功能未启用',
                 data: [],
-                disabled: true
+                disabled: true,
             });
         }
 
         // 过滤可见消息，并在返回前移除可能的敏感字段（如果有）
         // 按时间倒序排列
         const publicMessages = messages
-            .filter(msg => msg.isVisible)
+            .filter((msg) => msg.isVisible)
             .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-            .map(msg => ({
+            .map((msg) => ({
                 id: msg.id,
                 nickname: msg.nickname,
                 content: msg.content,
@@ -88,17 +117,16 @@ export async function handleGuestbookGet(env) {
                 status: msg.status, // approved, replied
                 createdAt: msg.createdAt,
                 reply: msg.reply,
-                replyAt: msg.replyAt
+                replyAt: msg.replyAt,
             }));
 
         return createJsonResponse({
             success: true,
             data: publicMessages,
             config: {
-                enabled: true
-            }
+                enabled: true,
+            },
         });
-
     } catch (e) {
         console.error('[Guestbook Error] Get:', e);
         return createErrorResponse('获取留言失败', 500);
@@ -111,7 +139,7 @@ export async function handleGuestbookGet(env) {
 export async function handleGuestbookPost(request, env) {
     try {
         const storageAdapter = await getStorageAdapter(env);
-        const settings = await storageAdapter.get(KV_KEY_SETTINGS).then(res => res || {});
+        const settings = await storageAdapter.get(KV_KEY_SETTINGS).then((res) => res || {});
         const guestbookConfig = settings.guestbook || DEFAULT_SETTINGS.guestbook;
 
         if (!guestbookConfig.enabled) {
@@ -119,14 +147,25 @@ export async function handleGuestbookPost(request, env) {
         }
 
         const body = await readJsonWithLimit(request, JSON_BODY_LIMITS.small);
-        const { nickname, content, type } = body;
+        const { nickname, content, type } =
+            body !== null && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
-        // 基础验证
-        if (!content || content.trim().length === 0) {
+        // 基础验证：字段类型不对按 400 处理，不能带着任意值进存储
+        if (
+            (nickname !== undefined && nickname !== null && typeof nickname !== 'string') ||
+            typeof content !== 'string'
+        ) {
+            return createErrorResponse('留言格式不正确', 400);
+        }
+        if (content.trim().length === 0) {
             return createErrorResponse('留言内容不能为空', 400);
         }
         if (content.length > 500) {
             return createErrorResponse('留言内容过长（最大500字）', 400);
+        }
+        const clientIp = request.headers.get('CF-Connecting-IP') || '';
+        if (clientIp && isWithinPostCooldown(clientIp)) {
+            return createErrorResponse('留言太频繁，请稍后再试', 429);
         }
 
         let finalNickname = nickname ? nickname.trim() : '匿名用户';
@@ -139,20 +178,22 @@ export async function handleGuestbookPost(request, env) {
             id: crypto.randomUUID(),
             nickname: finalNickname,
             content: content.trim(),
-            type: type || 'general', // general, feature, bug
+            type: GUESTBOOK_TYPES.has(type) ? type : 'general', // general, feature, bug
             createdAt: new Date().toISOString(),
             status: 'pending',
             isVisible: !guestbookConfig.requireAudit, // 如果不需要审核，则默认可见
             reply: null,
-            replyAt: null
+            replyAt: null,
         };
 
         // 保存
         await persistGuestbookMessage(storageAdapter, newMessage);
+        if (clientIp) recordGuestbookPost(clientIp);
 
         // 发送通知给管理员
         try {
-            const messageText = `📝 *新留言提醒*\n\n` +
+            const messageText =
+                `📝 *新留言提醒*\n\n` +
                 `*用户*: ${finalNickname}\n` +
                 `*类型*: ${newMessage.type}\n` +
                 `*内容*: ${newMessage.content}\n` +
@@ -165,9 +206,8 @@ export async function handleGuestbookPost(request, env) {
         return createJsonResponse({
             success: true,
             message: newMessage.isVisible ? '留言提交成功' : '留言提交成功，等待管理员审核',
-            data: newMessage
+            data: newMessage,
         });
-
     } catch (e) {
         console.error('[Guestbook Error] Post:', e);
         return createErrorResponse(e.status === 413 ? e.message : '提交留言失败', e.status || 500);
@@ -183,11 +223,13 @@ export async function handleGuestbookManageGet(env) {
         const messages = await loadGuestbookMessages(storageAdapter);
 
         // 管理端返回所有字段，按时间倒序
-        const sortedMessages = messages.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        const sortedMessages = messages.sort(
+            (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+        );
 
         return createJsonResponse({
             success: true,
-            data: sortedMessages
+            data: sortedMessages,
         });
     } catch (e) {
         console.error('[Guestbook Manage Error] Get:', e);
@@ -209,7 +251,7 @@ export async function handleGuestbookManageAction(request, env) {
         const storageAdapter = await getStorageAdapter(env);
         const messages = await loadGuestbookMessages(storageAdapter);
 
-        const index = messages.findIndex(m => m.id === id);
+        const index = messages.findIndex((m) => m.id === id);
         if (index === -1) {
             return createErrorResponse('留言不存在', 404);
         }
@@ -248,9 +290,8 @@ export async function handleGuestbookManageAction(request, env) {
         return createJsonResponse({
             success: true,
             message: '操作成功',
-            data: updatedMessage
+            data: updatedMessage,
         });
-
     } catch (e) {
         console.error('[Guestbook Manage Error] Action:', e);
         return createErrorResponse(`操作失败: ${e.message}`, e.status || 500);
